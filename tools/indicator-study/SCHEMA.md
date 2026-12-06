@@ -219,6 +219,27 @@ Named gradients: `viridis`, `inferno`, `magma`, `plasma`, `warm`, `cool`, `rainb
 |-------|------|-------------|
 | `time` | `string` (ISO) | **Required**. X-axis time |
 
+#### `type: "vline-daily"`
+
+Draws vertical lines at specified times-of-day on every active trading date present in the loaded series (automatically skipping weekends and market holidays with no data).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `times` | `array` | **Required**. `"HH:MM"` / `"HH:MM:SS"` strings (`"00:00"`–`"24:00"`), or `{ time, label?, color?, width?, dash?, size? }` objects |
+| `timeZone` | `string` | Optional (`"UTC"` default). `"UTC"` (face-value ISO `...Z`), `"local"`, or IANA zone (e.g. `"America/New_York"`) |
+
+Times outside a day's actual data span (beyond one bar interval, e.g. `"20:00"` on an early-close day) are skipped; bar-end boundary times (e.g. `"20:00"` after a `19:59` 1-minute bar) are placed on the day's closing seam without overlapping the next day's open. Non-draggable.
+
+```json
+{
+  "type": "vline-daily",
+  "times": ["04:00", "09:30", "16:00", "20:00"],
+  "color": "#2196F3",
+  "width": 1,
+  "dash": "3,3"
+}
+```
+
 #### `type: "text"`
 
 | Field | Type | Description |
@@ -259,6 +280,32 @@ Named gradients: `viridis`, `inferno`, `magma`, `plasma`, `warm`, `cool`, `rainb
 | `time2` | `string` | Optional. Right X bound |
 | `data` | `array` | Multi-zone: `[{ value1, value2, time1?, time2? }, ...]` |
 | `labelColor` | `string` | `"var(--fg)"` |
+
+#### `type: "zone-daily"`
+
+Shades recurring daily time-of-day intervals (e.g. pre-market and post-market sessions) on every active date present in the loaded series.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `zones` | `array` | Multi-interval: `[{ from, to, color?, label?, labelColor?, value1?, value2? }, ...]` |
+| `from` | `string` | Single-interval start (`"HH:MM"` or `"HH:MM:SS"`, when `zones` is omitted) |
+| `to` | `string` | Single-interval end (`"HH:MM"` or `"HH:MM:SS"`, `from < to`) |
+| `value1` | `number` | Optional Y bound 1 (spans full pane height when `value1`/`value2` are omitted) |
+| `value2` | `number` | Optional Y bound 2 |
+| `timeZone` | `string` | Optional (`"UTC"` default). `"UTC"`, `"local"`, or IANA zone (e.g. `"America/New_York"`) |
+| `labelColor` | `string` | `"var(--fg)"` |
+
+Intervals that do not overlap a day's actual bars are skipped; partially covered sessions (such as `"16:00"`–`"20:00"` on a `17:00` early-close day) clamp to that day's data span. Non-draggable.
+
+```json
+{
+  "type": "zone-daily",
+  "zones": [
+    { "from": "04:00", "to": "09:30", "color": "rgba(33,150,243,0.07)", "label": "Pre" },
+    { "from": "16:00", "to": "20:00", "color": "rgba(156,39,176,0.07)", "label": "Post" }
+  ]
+}
+```
 
 #### `type: "hline-multi"` (data-driven)
 

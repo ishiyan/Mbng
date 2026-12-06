@@ -63,7 +63,7 @@ Data files are self-sufficient (auto-layout). Layout files refine presentation a
 - **7 series types**: bar (OHLCV), scalar, trade, quote, annotation, heatmap, band
 - **Multiple price views**: candlesticks, OHLC bars, line, area, dots
 - **Indicator panes**: unlimited, with lines, bands, lineAreas, heatmaps, horizontals
-- **6 annotation types**: hline, vline, text, arrow, zone, line — static or draggable
+- **Annotation overlays**: hline, vline, text, arrow, zone, line (static or draggable), plus recurring daily session markers (`vline-daily`, `zone-daily`)
 - **Data-driven annotations**: markers (triangle/arrow shapes) from annotation series
 - **Navigation pane**: brush-based zoom with optional initial `"selection"` range in layout JSON; disable pane with `"nav": false`
 - **Replay controls**: step through bars one at a time or in batches
@@ -96,6 +96,7 @@ examples/           — Sample data and layout files
 | `example-annotations-data.json` | `example-annotations-layout.json` | Data-driven markers |
 | `example-data.json` | `example-layout-draggable-annotations.json` | All draggable types |
 | `example-selection-data.json` | `example-selection-layout.json` | 500-bar study with initial navigation `selection` range |
+| `example-sessions-data.json` | `example-sessions-layout.json` | Intraday extended-hours sessions (`vline-daily` + `zone-daily`) across holiday, early-close, and weekend gaps |
 
 ## Key Design Decisions
 

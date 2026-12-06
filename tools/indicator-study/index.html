@@ -676,6 +676,290 @@ function arrowPath(x, y, sz, direction) {
   }
 }
 
+const DRAGGABLE_ANNOTATION_TYPES = new Set(['hline', 'vline', 'text', 'arrow', 'line', 'zone']);
+const ZONE_ANNOTATION_TYPES = new Set(['zone', 'zone-daily']);
+const _tzFormatterCache = new Map();
+
+/**
+ * Parse "HH:MM" or "HH:MM:SS" (00:00..24:00) into milliseconds from start of day.
+ * Returns null if invalid.
+ */
+function parseTimeOfDayMs(str) {
+  if (typeof str !== 'string') return null;
+  const m = str.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const hh = +m[1];
+  const mm = +m[2];
+  const ss = m[3] !== undefined ? +m[3] : 0;
+  if (hh === 24 && mm === 0 && ss === 0) return 86400000;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+  return ((hh * 3600) + (mm * 60) + ss) * 1000;
+}
+
+function formatDateKey(year, month, day) {
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function extractIntlParts(formatter, date) {
+  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  for (const p of formatter.formatToParts(date)) {
+    switch (p.type) {
+      case 'year': year = +p.value; break;
+      case 'month': month = +p.value; break;
+      case 'day': day = +p.value; break;
+      case 'hour': hour = +p.value === 24 ? 0 : +p.value; break;
+      case 'minute': minute = +p.value; break;
+      case 'second': second = +p.value; break;
+    }
+  }
+  return { year, month, day, hour, minute, second };
+}
+
+function getTimeZoneAdapter(timeZone) {
+  const tz = typeof timeZone === 'string' && timeZone.trim() ? timeZone.trim() : 'UTC';
+  const upper = tz.toUpperCase();
+  if (upper === 'UTC' || upper === 'Z') {
+    return {
+      key: 'UTC',
+      getDateParts(d) {
+        const year = d.getUTCFullYear();
+        const month = d.getUTCMonth() + 1;
+        const day = d.getUTCDate();
+        return { year, month, day, dateKey: formatDateKey(year, month, day) };
+      },
+      buildTimestamp(year, month, day, timeOfDayMs) {
+        return Date.UTC(year, month - 1, day) + timeOfDayMs;
+      }
+    };
+  }
+  if (tz.toLowerCase() === 'local') {
+    return {
+      key: 'local',
+      getDateParts(d) {
+        const year = d.getFullYear();
+        const month = d.getMonth() + 1;
+        const day = d.getDate();
+        return { year, month, day, dateKey: formatDateKey(year, month, day) };
+      },
+      buildTimestamp(year, month, day, timeOfDayMs) {
+        const totalSec = Math.floor(timeOfDayMs / 1000);
+        const ms = timeOfDayMs % 1000;
+        const hh = Math.floor(totalSec / 3600);
+        const mm = Math.floor((totalSec % 3600) / 60);
+        const ss = totalSec % 60;
+        return +new Date(year, month - 1, day, hh, mm, ss, ms);
+      }
+    };
+  }
+
+  let formatter = _tzFormatterCache.get(tz);
+  if (formatter === undefined) {
+    try {
+      formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        hourCycle: 'h23',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
+    } catch (_err) {
+      formatter = null;
+    }
+    _tzFormatterCache.set(tz, formatter);
+  }
+  if (!formatter) return getTimeZoneAdapter('UTC');
+
+  return {
+    key: tz,
+    getDateParts(d) {
+      const p = extractIntlParts(formatter, d);
+      return { year: p.year, month: p.month, day: p.day, dateKey: formatDateKey(p.year, p.month, p.day) };
+    },
+    buildTimestamp(year, month, day, timeOfDayMs) {
+      const totalSec = Math.floor(timeOfDayMs / 1000);
+      const ms = timeOfDayMs % 1000;
+      const hh = Math.floor(totalSec / 3600);
+      const mm = Math.floor((totalSec % 3600) / 60);
+      const ss = totalSec % 60;
+      const desiredUtcLike = Date.UTC(year, month - 1, day, hh, mm, ss, ms);
+      let guess = desiredUtcLike;
+      for (let pass = 0; pass < 2; pass++) {
+        const p = extractIntlParts(formatter, new Date(guess));
+        const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, ms);
+        guess += (desiredUtcLike - asUtc);
+      }
+      return guess;
+    }
+  };
+}
+
+/**
+ * Group full series timestamps into active trading-day buckets for a timezone,
+ * cached on timeScale so brushing/zooming never rescans all intraday bars.
+ */
+function getDailySeriesContext(timeScale, timeZone) {
+  const adapter = getTimeZoneAdapter(timeZone);
+  if (!timeScale._dailyContextCache) timeScale._dailyContextCache = new Map();
+  const cached = timeScale._dailyContextCache.get(adapter.key);
+  if (cached) return cached;
+
+  const fullDates = timeScale._fullDomain || timeScale.domain() || [];
+  const bucketMap = new Map();
+  const buckets = [];
+  for (let i = 0; i < fullDates.length; i++) {
+    const d = fullDates[i];
+    const ms = +d;
+    if (!Number.isFinite(ms)) continue;
+    const parts = adapter.getDateParts(d);
+    let bucket = bucketMap.get(parts.dateKey);
+    if (!bucket) {
+      bucket = {
+        year: parts.year,
+        month: parts.month,
+        day: parts.day,
+        dateKey: parts.dateKey,
+        bars: [],
+        times: [],
+        tFirst: Infinity,
+        tLast: -Infinity
+      };
+      bucketMap.set(parts.dateKey, bucket);
+      buckets.push(bucket);
+    }
+    bucket.bars.push(d);
+    bucket.times.push(ms);
+    if (ms < bucket.tFirst) bucket.tFirst = ms;
+    if (ms > bucket.tLast) bucket.tLast = ms;
+  }
+
+  const deltas = [];
+  outer: for (const bucket of buckets) {
+    for (let j = 1; j < bucket.times.length; j++) {
+      const dt = bucket.times[j] - bucket.times[j - 1];
+      if (dt > 0) {
+        deltas.push(dt);
+        if (deltas.length >= 2000) break outer;
+      }
+    }
+  }
+  let barStepMs = 60000;
+  if (deltas.length > 0) {
+    deltas.sort((a, b) => a - b);
+    barStepMs = deltas[Math.floor(deltas.length / 2)];
+  }
+
+  const ctx = { adapter, buckets, barStepMs, domainRef: fullDates };
+  timeScale._dailyContextCache.set(adapter.key, ctx);
+  return ctx;
+}
+
+function resolveDailyBarPoint(targetMs, bucket, barStepMs, clampOutside) {
+  if (!clampOutside) {
+    if (targetMs < bucket.tFirst - barStepMs || targetMs > bucket.tLast + barStepMs) {
+      return null;
+    }
+  }
+  if (targetMs < bucket.tFirst) {
+    return { bar: bucket.bars[0], offset: -0.5 };
+  }
+  if (targetMs > bucket.tLast) {
+    return { bar: bucket.bars[bucket.bars.length - 1], offset: 0.5 };
+  }
+  const idx = d3.bisectLeft(bucket.times, targetMs);
+  const safeIdx = Math.max(0, Math.min(bucket.bars.length - 1, idx));
+  return { bar: bucket.bars[safeIdx], offset: 0 };
+}
+
+function resolveDailyVlines(ann, timeScale) {
+  const ctx = getDailySeriesContext(timeScale, ann.timeZone);
+  if (ann._dailyVlineCache && ann._dailyVlineCache.domainRef === ctx.domainRef) {
+    return ann._dailyVlineCache.items;
+  }
+  const baseColor = ann.color || 'var(--fg)';
+  const baseWidth = ann.width || 1;
+  const baseDash = ann.dash || '';
+  const baseSize = ann.size || 9;
+  const specs = [];
+  for (const entry of (ann.times || [])) {
+    if (typeof entry === 'string') {
+      const tod = parseTimeOfDayMs(entry);
+      if (tod !== null) {
+        specs.push({ tod, color: baseColor, width: baseWidth, dash: baseDash, size: baseSize, label: ann.label });
+      }
+    } else if (entry && typeof entry === 'object') {
+      const tod = parseTimeOfDayMs(entry.time);
+      if (tod !== null) {
+        specs.push({
+          tod,
+          color: entry.color || baseColor,
+          width: entry.width !== undefined ? entry.width : baseWidth,
+          dash: entry.dash !== undefined ? entry.dash : baseDash,
+          size: entry.size || baseSize,
+          label: entry.label !== undefined ? entry.label : ann.label
+        });
+      }
+    }
+  }
+  const items = [];
+  for (const bucket of ctx.buckets) {
+    for (const spec of specs) {
+      const targetMs = ctx.adapter.buildTimestamp(bucket.year, bucket.month, bucket.day, spec.tod);
+      const pt = resolveDailyBarPoint(targetMs, bucket, ctx.barStepMs, false);
+      if (pt) {
+        items.push({ bar: pt.bar, offset: pt.offset, spec });
+      }
+    }
+  }
+  ann._dailyVlineCache = { domainRef: ctx.domainRef, items };
+  return items;
+}
+
+function resolveDailyZones(ann, timeScale) {
+  const ctx = getDailySeriesContext(timeScale, ann.timeZone);
+  if (ann._dailyZoneCache && ann._dailyZoneCache.domainRef === ctx.domainRef) {
+    return ann._dailyZoneCache.items;
+  }
+  const rawZones = Array.isArray(ann.zones)
+    ? ann.zones
+    : (ann.from !== undefined && ann.to !== undefined ? [ann] : []);
+  const baseColor = ann.color || 'rgba(128,128,128,0.1)';
+  const baseLabelColor = ann.labelColor || 'var(--fg)';
+  const specs = [];
+  for (const z of rawZones) {
+    if (!z || typeof z !== 'object') continue;
+    const fromTod = parseTimeOfDayMs(z.from);
+    const toTod = parseTimeOfDayMs(z.to);
+    if (fromTod === null || toTod === null || fromTod >= toTod) continue;
+    specs.push({
+      fromTod,
+      toTod,
+      color: z.color || baseColor,
+      label: z.label !== undefined ? z.label : (rawZones.length === 1 ? ann.label : undefined),
+      labelColor: z.labelColor || baseLabelColor,
+      value1: z.value1 !== undefined ? z.value1 : ann.value1,
+      value2: z.value2 !== undefined ? z.value2 : ann.value2
+    });
+  }
+  const items = [];
+  for (const bucket of ctx.buckets) {
+    for (const spec of specs) {
+      const fromMs = ctx.adapter.buildTimestamp(bucket.year, bucket.month, bucket.day, spec.fromTod);
+      const toMs = ctx.adapter.buildTimestamp(bucket.year, bucket.month, bucket.day, spec.toTod);
+      if (toMs <= bucket.tFirst || fromMs >= bucket.tLast) continue;
+      const start = resolveDailyBarPoint(fromMs, bucket, ctx.barStepMs, true);
+      const end = resolveDailyBarPoint(toMs, bucket, ctx.barStepMs, true);
+      if (start && end) {
+        items.push({ start, end, spec });
+      }
+    }
+  }
+  ann._dailyZoneCache = { domainRef: ctx.domainRef, items };
+  return items;
+}
+
 /**
  * Draw annotations on a pane.
  * @param {Array} annotations - annotation config objects with .group reference
@@ -689,8 +973,13 @@ function drawAnnotations(annotations, timeScale, yScale, contentWidth, contentHe
   const group = annotations[0].group;
   group.selectAll('*').remove();
 
-  for (const ann of annotations) {
-    if (ann.draggable) continue; // handled by setupDraggableAnnotations
+  const ordered = [
+    ...annotations.filter(a => ZONE_ANNOTATION_TYPES.has(a.type)),
+    ...annotations.filter(a => !ZONE_ANNOTATION_TYPES.has(a.type))
+  ];
+
+  for (const ann of ordered) {
+    if (ann.draggable && DRAGGABLE_ANNOTATION_TYPES.has(ann.type)) continue; // handled by setupDraggableAnnotations
     const color = ann.color || 'var(--fg)';
     const width = ann.width || 1;
     const dash = ann.dash || '';
@@ -716,6 +1005,21 @@ function drawAnnotations(annotations, timeScale, yScale, contentWidth, contentHe
         if (ann.label) {
           group.append('text').attr('x', x + 3).attr('y', fontSize + 2)
             .attr('text-anchor', 'start').attr('font-size', fontSize).attr('fill', color).text(ann.label);
+        }
+        break;
+      }
+      case 'vline-daily': {
+        const items = resolveDailyVlines(ann, timeScale);
+        for (const item of items) {
+          const x = timeScale(item.bar, item.offset);
+          if (x === undefined || isNaN(x) || x < 0 || x > contentWidth) continue;
+          const s = item.spec;
+          group.append('line').attr('x1', x).attr('y1', 0).attr('x2', x).attr('y2', contentHeight)
+            .attr('stroke', s.color).attr('stroke-width', s.width).attr('stroke-dasharray', s.dash).attr('fill', 'none');
+          if (s.label) {
+            group.append('text').attr('x', x + 3).attr('y', s.size + 2)
+              .attr('text-anchor', 'start').attr('font-size', s.size).attr('fill', s.color).text(s.label);
+          }
         }
         break;
       }
@@ -762,6 +1066,39 @@ function drawAnnotations(annotations, timeScale, yScale, contentWidth, contentHe
             group.append('text').attr('x', xLeft + 4).attr('y', yTop + fontSize + 2)
               .attr('text-anchor', 'start').attr('font-size', fontSize).attr('fill', ann.labelColor || 'var(--fg)')
               .text(ann.label);
+          }
+        }
+        break;
+      }
+      case 'zone-daily': {
+        const items = resolveDailyZones(ann, timeScale);
+        for (const item of items) {
+          const rawX1 = timeScale(item.start.bar, item.start.offset);
+          const rawX2 = timeScale(item.end.bar, item.end.offset);
+          if (rawX1 === undefined || rawX2 === undefined || isNaN(rawX1) || isNaN(rawX2)) continue;
+          const left = Math.min(rawX1, rawX2);
+          const right = Math.max(rawX1, rawX2);
+          if (right <= 0 || left >= contentWidth || right <= left) continue;
+          const visLeft = Math.max(0, left);
+          const visRight = Math.min(contentWidth, right);
+          const visWidth = visRight - visLeft;
+          const s = item.spec;
+          let yTop = 0;
+          let h = contentHeight;
+          if (s.value1 !== undefined && s.value2 !== undefined && !isNaN(s.value1) && !isNaN(s.value2)) {
+            const y1 = yScale(s.value1);
+            const y2 = yScale(s.value2);
+            if (isNaN(y1) || isNaN(y2)) continue;
+            yTop = Math.min(y1, y2);
+            h = Math.abs(y2 - y1);
+          }
+          group.append('rect').attr('x', visLeft).attr('y', yTop)
+            .attr('width', visWidth).attr('height', h)
+            .attr('fill', s.color).attr('stroke', 'none');
+          if (s.label && visWidth >= 20) {
+            group.append('text').attr('x', visLeft + 4).attr('y', yTop + fontSize + 2)
+              .attr('text-anchor', 'start').attr('font-size', fontSize).attr('fill', s.labelColor)
+              .text(s.label);
           }
         }
         break;
@@ -2080,6 +2417,14 @@ function renderLinear() {
   }
 
   focus.append('g').attr('class', 'price').attr('clip-path', `url(#${clipId})`);
+  const linearAnnotations = [];
+  if (cfg.pricePane && Array.isArray(cfg.pricePane.annotations) && cfg.pricePane.annotations.length > 0) {
+    const gAnnotations = focus.append('g').attr('class', 'annotations').attr('clip-path', `url(#${clipId})`);
+    for (let ai = 0; ai < cfg.pricePane.annotations.length; ai++) {
+      const ann = cfg.pricePane.annotations[ai];
+      linearAnnotations.push({ ...ann, group: gAnnotations, _dragId: `linear-price-${ai}`, _layoutRef: ann });
+    }
+  }
   focus.append('g').attr('class', 'x axis').attr('transform', `translate(0,${height})`);
   focus.append('g').attr('class', 'y axis');
   if (isCrosshair) {
@@ -2091,6 +2436,10 @@ function renderLinear() {
     .attr('transform', `translate(${marginNav.left},${marginNav.top})`);
   nav.append('g').attr('class', 'area');
   nav.append('g').attr('class', 'pane');
+
+  function onLinearDragEnd() {
+    if (typeof window._forceSyncEditor === 'function') window._forceSyncEditor();
+  }
 
   // Draw function
   function draw() {
@@ -2108,6 +2457,10 @@ function renderLinear() {
     }
     if (isVolume && hasQuoteSize) {
       drawQuoteSizeBars(focus.select('g.quote-size'), sliced, x, yQuoteSize, height);
+    }
+    if (linearAnnotations.length > 0) {
+      drawAnnotations(linearAnnotations, x, y, width, height);
+      setupDraggableAnnotations(linearAnnotations, x, y, width, height, onLinearDragEnd);
     }
     focus.select('g.x.axis').call(xAxisBottom);
     focus.select('g.y.axis').call(yAxisLeft);
@@ -2131,7 +2484,9 @@ function renderLinear() {
   brushNav.on('end', brushed);
 
   // Set domains
-  x.domain(data.map(accessor.time));
+  const fullLinearDomain = data.map(accessor.time);
+  x.domain(fullLinearDomain);
+  x._fullDomain = fullLinearDomain;
   xNav.domain(x.domain());
   y.domain(getLinearYDomain(kind, data, accessor));
   yNav.domain(y.domain());
@@ -2276,7 +2631,9 @@ function render() {
     navPane.brush.on('end', brushed);
   }
 
-  timePane.timeScale.domain(cfg.ohlcv.data.map(pricePane.priceAccessor.time));
+  const fullOhlcvDomain = cfg.ohlcv.data.map(pricePane.priceAccessor.time);
+  timePane.timeScale.domain(fullOhlcvDomain);
+  timePane.timeScale._fullDomain = fullOhlcvDomain;
   if (navPane.timeScale) navPane.timeScale.domain(timePane.timeScale.domain());
   pricePane.yPrice.domain(primitives.scale.plot.ohlc(cfg.ohlcv.data, pricePane.priceAccessor).domain());
   if (navPane.priceScale) navPane.priceScale.domain(pricePane.yPrice.domain());
