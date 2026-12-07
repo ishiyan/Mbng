@@ -323,6 +323,10 @@ const smoothBrushing = false;
 const verticalArrowGap = 3;
 const minArrowWidth = 3;
 const arrowHeightToWidthRatio = 5 / 4;
+const LINEAR_BAR = 'bar';
+const LINEAR_QUOTE = 'quote';
+const LINEAR_TRADE = 'trade';
+const LINEAR_SCALAR = 'scalar';
 
 /* ═══════════════════════════════════════════════════════════════════
  *  STATE
@@ -334,6 +338,7 @@ let currentSelectionDomain = null;
 let pendingSelection = undefined;
 let lastSelectionWarning = null;
 let isCandlestick = true;
+let linearViewMode = 'candlesticks';
 let isVolume = true;
 let isCrosshair = false;
 
@@ -494,6 +499,24 @@ function appendText(group, left, top, text) {
     .attr('x', left).attr('y', top).text(text);
 }
 
+function measureTimeAnnotationWidth(svg, fmtStr) {
+  if (!fmtStr) return 65;
+  const sample = d3.timeFormat(fmtStr)(new Date(2026, 10, 30, 23, 59, 59));
+  const t = appendText(svg, 0, 0, sample);
+  const r = textBoundingClientRect(t, true);
+  const textWidth = r.width > 0 ? r.width : sample.length * 6;
+  return Math.max(65, Math.ceil(textWidth + 12));
+}
+
+function formatCountStatus(count, total, kind) {
+  const effectiveKind = kind || LINEAR_BAR;
+  if (count === 0 && total === null) {
+    return effectiveKind === LINEAR_BAR ? 'No OHLCV data' : 'No data';
+  }
+  const ratio = total !== null ? `${count} / ${total}` : `${count}`;
+  return effectiveKind === LINEAR_BAR ? `${ratio} bars` : `${ratio} points [${effectiveKind}]`;
+}
+
 function findOhlcv(data, time) {
   for (const d of data) {
     if (+d.time >= +time) return d;
@@ -501,10 +524,17 @@ function findOhlcv(data, time) {
   return null;
 }
 
-function getArrowPrice(data, arrow) {
+function getArrowPrice(data, arrow, kind) {
   if (arrow.value != null) return +arrow.value;
-  const ohlcv = findOhlcv(data, arrow.time);
-  if (ohlcv != null) return arrow.down ? ohlcv.high : ohlcv.low;
+  const item = findOhlcv(data, arrow.time);
+  if (item != null) {
+    let v;
+    if (kind === LINEAR_QUOTE) v = arrow.down ? item.askPrice : item.bidPrice;
+    else if (kind === LINEAR_TRADE) v = item.price;
+    else if (kind === LINEAR_SCALAR) v = item.value;
+    else v = arrow.down ? item.high : item.low;
+    return Number.isFinite(v) ? v : 0;
+  }
   return 0;
 }
 
@@ -1566,8 +1596,9 @@ function createTimePane(cfg, lh, lv, svg) {
   if (cfg.timeTicksFormat !== undefined) pane.timeAxis.tickFormat(d3.timeFormat(cfg.timeTicksFormat));
   if (cfg.timeTicks !== undefined) pane.timeAxis.ticks(cfg.timeTicks);
   else pane.timeAxis.ticks(lh.content.width / defaultWhitespaceBetweenTimeTicks);
+  const annotationWidth = measureTimeAnnotationWidth(svg, cfg.timeAnnotationFormat || cfg.timeTicksFormat);
   pane.timeAnnotation = primitives.plot.axisannotation().axis(pane.timeAxis).orient('bottom')
-    .width(65).translate([0, lv.timeAxis.top - lv.pricePane.top]);
+    .width(annotationWidth).translate([0, lv.timeAxis.top - lv.pricePane.top]);
   if (cfg.timeAnnotationFormat !== undefined) pane.timeAnnotation.format(d3.timeFormat(cfg.timeAnnotationFormat));
   pane.group = svg.append('g').attr('class', 'x axis').attr('height', lv.timeAxis.height)
     .attr('transform', `translate(${lh.content.left}, ${lv.timeAxis.top})`);
@@ -1575,19 +1606,21 @@ function createTimePane(cfg, lh, lv, svg) {
   return pane;
 }
 
-function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, useCandlestick, useVolume, useCrosshair, id, onDragEnd) {
+function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, viewMode, useVolume, useCrosshair, id, onDragEnd) {
   const cf = cfg.pricePane;
+  const kind = cfg._primaryKind || LINEAR_BAR;
+  const data = (cfg.ohlcv && cfg.ohlcv.data) || [];
   const pane = {
-    group: null, groupPrice: null, groupVolume: null, groupAxisLeft: null, groupAxisRight: null,
+    group: null, groupPrice: null, groupVolume: null, groupQuoteSize: null, groupAxisLeft: null, groupAxisRight: null,
     yPrice: d3.scaleLinear().range([lv.pricePane.height, 0]),
-    yVolume: null, yMarginFactorTop: 1, yMarginFactorBottom: 1,
+    yVolume: null, yQuoteSize: null, yMarginFactorTop: 1, yMarginFactorBottom: 1,
     yAxisLeft: null, yAxisRight: null, priceShape: null, priceAccessor: null, volume: null,
     indicatorBands: [], indicatorLineAreas: [], indicatorHorizontals: [], indicatorLines: [], indicatorArrows: []
   };
   const factor = cf.valueMarginPercentageFactor || 0;
   pane.yMarginFactorTop = 1 + factor;
   pane.yMarginFactorBottom = 1 - factor;
-  pane.priceShape = (useCandlestick ? primitives.plot.candlestick() : primitives.plot.ohlc())
+  pane.priceShape = getLinearPriceShape(kind, viewMode)
     .xScale(timeScale).yScale(pane.yPrice);
   pane.priceAccessor = pane.priceShape.accessor();
 
@@ -1652,19 +1685,33 @@ function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, useC
     pane.indicatorLines.push(il);
   }
 
-  pane.groupPrice = pane.group.append('g').attr('class', 'price').attr('clip-path', clipUrl);
-
-  if (useVolume) {
+  const hasVolumeData = (kind === LINEAR_BAR || kind === LINEAR_TRADE) &&
+    data.some(d => d.volume != null && Number.isFinite(d.volume));
+  const hasQuoteSize = kind === LINEAR_QUOTE &&
+    data.some(d => (d.bidSize != null && Number.isFinite(d.bidSize)) || (d.askSize != null && Number.isFinite(d.askSize)));
+  if (useVolume && hasVolumeData) {
     pane.yVolume = d3.scaleLinear().range([pane.yPrice(0), pane.yPrice(0.3)]);
     pane.volume = primitives.plot.volume().xScale(timeScale).yScale(pane.yVolume);
     pane.groupVolume = pane.group.append('g').attr('class', 'volume').attr('clip-path', clipUrl);
   }
+  if (useVolume && hasQuoteSize) {
+    const maxSize = d3.max(data, d => Math.max(d.bidSize || 0, d.askSize || 0)) || 0;
+    const zeroY = lv.pricePane.height * 0.7;
+    const topY = lv.pricePane.height * 0.5;
+    const botY = lv.pricePane.height * 0.9;
+    pane.yQuoteSize = d3.scaleLinear().domain([0, (maxSize || 1) * 1.1]).range([0, zeroY - topY]);
+    pane.yQuoteSize._zeroY = zeroY;
+    pane.yQuoteSize._botMax = botY - zeroY;
+    pane.groupQuoteSize = pane.group.append('g').attr('class', 'quote-size').attr('clip-path', clipUrl);
+  }
+
+  pane.groupPrice = pane.group.append('g').attr('class', 'price').attr('clip-path', clipUrl);
 
   // Arrows
   let gArrows;
   for (const arrow of (cf.arrows || [])) {
     if (!gArrows) gArrows = pane.group.append('g').attr('class', 'arrows').attr('clip-path', clipUrl);
-    const price = getArrowPrice(cfg.ohlcv.data, arrow);
+    const price = getArrowPrice(data, arrow, kind);
     const ia = {
       isDown: arrow.down, path: null, price: price, arrow: null
     };
@@ -1732,7 +1779,8 @@ function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, useC
     let mx = Math.round(timeDomain[1]);
     if (mn < 0) mn = 0;
     if (mx > datumLastIndex) mx = datumLastIndex;
-    const priceDomain = primitives.scale.plot.ohlc(datum.slice(mn, mx + 1), this.priceAccessor).domain();
+    const sliced = datum.slice(mn, mx + 1);
+    const priceDomain = getLinearYDomain(kind, sliced, this.priceAccessor);
     let mnTime = datum[mn] !== undefined ? +datum[mn].time : 0;
     let mxTime = datum[mx] !== undefined ? +datum[mx].time : 0;
     let minPrice = priceDomain[0];
@@ -1776,7 +1824,9 @@ function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, useC
     // Arrow domain expansion
     let arrowWidth, arrowHeight;
     if (this.indicatorArrows.length > 0) {
-      const slotWidth = this.priceShape.width()(timePane.timeScale);
+      const slotWidth = typeof this.priceShape.width === 'function'
+        ? this.priceShape.width()(timePane.timeScale)
+        : timePane.timeScale.band();
       arrowWidth = slotWidth < minArrowWidth ? minArrowWidth : slotWidth;
       arrowHeight = arrowWidth * arrowHeightToWidthRatio;
       const arrowDelta = arrowHeight + verticalArrowGap;
@@ -1812,8 +1862,11 @@ function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, useC
 
     this.indicatorBands.forEach(item => item.path.attr('d', item.area));
     this.indicatorLineAreas.forEach(item => item.path.attr('d', item.area));
-    this.groupPrice.call(this.priceShape);
     if (this.volume && this.groupVolume) this.groupVolume.call(this.volume);
+    if (this.yQuoteSize && this.groupQuoteSize) {
+      drawQuoteSizeBars(this.groupQuoteSize, sliced, timeScale, this.yQuoteSize, lv.pricePane.height);
+    }
+    this.groupPrice.call(this.priceShape);
     this.indicatorHorizontals.forEach(item => {
       const y = item.yScale(item.value);
       item.path.attr('x1', 0).attr('y1', y).attr('x2', item.contentWidth).attr('y2', y);
@@ -1953,9 +2006,10 @@ function createIndicatorPane(index, cfg, lh, lv, timeScale, timeAxisBottom, svg,
   // Crosshair
   if (useCrosshair) {
     const delta = lv.timeAxis.top - block.top;
+    const annotationWidth = measureTimeAnnotationWidth(svg, cfg.timeAnnotationFormat || cfg.timeTicksFormat);
     const timeAnnotation = primitives.plot.axisannotation().axis(timeAxisBottom).orient('bottom')
-      .width(65).translate([0, delta]);
-    if (cfg.timeAnnotationFormat) timeAnnotation.format(d3.timeFormat(cfg.timeAnnotationFormat));
+      .width(annotationWidth).translate([0, delta]);
+    if (cfg.timeAnnotationFormat !== undefined) timeAnnotation.format(d3.timeFormat(cfg.timeAnnotationFormat));
     let crosshair = primitives.plot.crosshair().xScale(timeScale).yScale(pane.yValue).xAnnotation(timeAnnotation)
       .verticalWireRange([lv.pricePane.top - block.top, delta]);
     if (cfg.axisLeft && cfg.axisRight) {
@@ -2150,6 +2204,7 @@ function heatColumn(yValue, heatmap, periodMin, periodRes, periodInverted, min, 
 function createNavPane(cfg, lh, lv, svg) {
   const width = lh.content.width;
   const height = lv.navigationPane.height;
+  const kind = cfg._primaryKind || LINEAR_BAR;
   const pane = {
     group: null, priceScale: null, timeScale: null, brush: null,
     area: null, line: null, timeAxis: null,
@@ -2161,8 +2216,8 @@ function createNavPane(cfg, lh, lv, svg) {
     pane.timeScale = primitives.scale.financetime().range([0, width]);
     pane.priceScale = d3.scaleLinear().range([heightWithoutTimeAxis, 0]);
     pane.brush = d3.brushX().extent([[0, 0], [width, heightWithoutTimeAxis]]);
-    if (nav.hasArea) pane.area = primitives.plot.ohlcarea().xScale(pane.timeScale).yScale(pane.priceScale);
-    if (nav.hasLine) pane.line = primitives.plot.closeline().xScale(pane.timeScale).yScale(pane.priceScale);
+    if (nav.hasArea) pane.area = getLinearNavArea(kind).xScale(pane.timeScale).yScale(pane.priceScale);
+    if (nav.hasLine) pane.line = getLinearNavLine(kind).xScale(pane.timeScale).yScale(pane.priceScale);
     if (nav.hasTimeAxis) {
       pane.timeAxis = d3.axisBottom(pane.timeScale).tickSizeOuter(0);
       if (nav.timeTicksFormat !== undefined) pane.timeAxis.tickFormat(d3.timeFormat(nav.timeTicksFormat));
@@ -2186,33 +2241,17 @@ function createNavPane(cfg, lh, lv, svg) {
  * ═══════════════════════════════════════════════════════════════════ */
 
 function updateLinearViewControls(kind) {
+  const effectiveKind = kind || LINEAR_BAR;
   const select = document.getElementById('linear-view-select');
   const candleToggle = document.getElementById('candlestick-toggle').parentElement;
   const volLabel = document.getElementById('volume-label');
   const volToggle = document.getElementById('volume-toggle').parentElement;
-  if (!kind) {
-    // OHLCV mode: show combobox (replaces candlestick toggle), show volume
-    select.style.display = '';
-    candleToggle.style.display = 'none';
-    volToggle.style.display = '';
-    volLabel.textContent = 'Volume';
-    select.innerHTML = '';
-    const ohlcvOptions = [['candlesticks', 'Candlesticks'], ['bars', 'Bars']];
-    for (const [val, label] of ohlcvOptions) {
-      const opt = document.createElement('option');
-      opt.value = val; opt.textContent = label;
-      if ((val === 'candlesticks') === isCandlestick) opt.selected = true;
-      select.appendChild(opt);
-    }
-    return;
-  }
-  // Linear mode: show linear select with appropriate options
   candleToggle.style.display = 'none';
   select.style.display = '';
   // Show/hide volume toggle based on whether data has volume
-  const hasVolume = kind === LINEAR_BAR || kind === LINEAR_TRADE || kind === LINEAR_QUOTE;
+  const hasVolume = effectiveKind === LINEAR_BAR || effectiveKind === LINEAR_TRADE || effectiveKind === LINEAR_QUOTE;
   volToggle.style.display = hasVolume ? '' : 'none';
-  volLabel.textContent = kind === LINEAR_QUOTE ? 'Sizes' : 'Volume';
+  volLabel.textContent = effectiveKind === LINEAR_QUOTE ? 'Sizes' : 'Volume';
   select.innerHTML = '';
   const options = {
     bar: [['candlesticks', 'Candlesticks'], ['bars', 'OHLC Bars'], ['line', 'Line'], ['area', 'Area']],
@@ -2220,7 +2259,7 @@ function updateLinearViewControls(kind) {
     trade: [['line', 'Line'], ['dots', 'Dots'], ['area', 'Area']],
     scalar: [['line', 'Line'], ['dots', 'Dots'], ['area', 'Area']]
   };
-  for (const [val, label] of (options[kind] || [])) {
+  for (const [val, label] of (options[effectiveKind] || options.bar)) {
     const opt = document.createElement('option');
     opt.value = val; opt.textContent = label;
     if (val === linearViewMode) opt.selected = true;
@@ -2229,13 +2268,8 @@ function updateLinearViewControls(kind) {
 }
 
 /* ═══════════════════════════════════════════════════════════════════
- *  LINEAR CHART MODE (Bar/Quote/Trade/Scalar)
+ *  ENTITY PLOT HELPERS (Bar/Quote/Trade/Scalar)
  * ═══════════════════════════════════════════════════════════════════ */
-
-const LINEAR_BAR = 'bar';
-const LINEAR_QUOTE = 'quote';
-const LINEAR_TRADE = 'trade';
-const LINEAR_SCALAR = 'scalar';
 
 /** Get the primary plot shape for a given entity kind and view mode */
 function getLinearPriceShape(kind, viewMode) {
@@ -2283,19 +2317,44 @@ function getLinearNavArea(kind) {
   return primitives.plot.valuearea();
 }
 
+/** Get nav line for a given entity kind */
+function getLinearNavLine(kind) {
+  switch (kind) {
+    case LINEAR_BAR: return primitives.plot.closeline();
+    case LINEAR_QUOTE: return primitives.plot.valueline().accessor(primitives.plot.quotearea().accessor());
+    case LINEAR_TRADE: return primitives.plot.tradeline();
+    case LINEAR_SCALAR: return primitives.plot.valueline();
+  }
+  return primitives.plot.valueline();
+}
+
 /** Get y-domain for linear data */
 function getLinearYDomain(kind, data, accessor) {
+  let domain;
   switch (kind) {
     case LINEAR_BAR:
-      return primitives.scale.plot.ohlc(data, accessor).domain();
+      domain = primitives.scale.plot.ohlc(data, accessor).domain();
+      break;
     case LINEAR_QUOTE:
-      return primitives.scale.plot.quotebar(data, accessor).domain();
+      domain = primitives.scale.plot.quotebar(data, accessor).domain();
+      break;
     case LINEAR_TRADE:
-      return primitives.scale.plot.tradeline(data, accessor).domain();
+      domain = primitives.scale.plot.tradeline(data, accessor).domain();
+      break;
     case LINEAR_SCALAR:
-      return primitives.scale.plot.valueline(data, accessor).domain();
+      domain = primitives.scale.plot.valueline(data, accessor).domain();
+      break;
+    default:
+      domain = [0, 1];
   }
-  return [0, 1];
+  if (!domain || domain.length < 2 || !Number.isFinite(domain[0]) || !Number.isFinite(domain[1])) {
+    return [0, 1];
+  }
+  if (domain[0] === domain[1]) {
+    const pad = domain[0] === 0 ? 1 : Math.abs(domain[0]) * 0.01;
+    return [domain[0] - pad, domain[1] + pad];
+  }
+  return domain;
 }
 
 /** Draw stacked bid/ask size bars for quote data */
@@ -2337,228 +2396,20 @@ function drawQuoteSizeBars(g, data, xScale, yScale, chartHeight) {
   });
 }
 
-let linearViewMode = 'candlesticks'; // default, updated per entity kind
-
-function renderLinear() {
-  const cfg = config;
-  if (!cfg) return;
-  const data = cfg._linearData;
-  if (!data || data.length === 0) {
-    d3.select('#chart-svg').select('svg').remove();
-    setStatus(fullData ? `0 / ${fullData.length} points` : 'No data');
-    return;
-  }
-
-  const kind = cfg._linearKind;
-  const e = document.getElementById('chart-width');
-  if (!e) return;
-  const refWidth = e.offsetWidth;
-  const widthFraction = cfg.widthFraction || 1;
-  const heightFraction = cfg.heightFraction || 0.618;
-  const w = widthFraction * refWidth;
-  const h = heightFraction * w;
-
-  const margin = { top: 10, bottom: 20, right: 80, left: 35 };
-  const marginNav = { top: h - 30 - 14, bottom: 14, right: margin.right, left: margin.left };
-
-  const container = d3.select('#chart-svg');
-  container.select('svg').remove();
-  const svgOuter = container.append('svg').attr('width', w).attr('height', h);
-  const svg = svgOuter.append('g').attr('transform', `translate(${margin.left},${margin.top})`);
-
-  const width = w - margin.left - margin.right;
-  const height = marginNav.top - margin.top - margin.bottom;
-  const heightNav = h - marginNav.top - marginNav.bottom;
-
-  const x = primitives.scale.financetime().range([0, width]);
-  const y = d3.scaleLinear().range([height, 0]);
-  const xNav = primitives.scale.financetime().range([0, width]);
-  const yNav = d3.scaleLinear().range([heightNav, 0]);
-  const brushNav = d3.brushX().extent([[0, 0], [width, heightNav + 4]]);
-
-  const priceShape = getLinearPriceShape(kind, linearViewMode).xScale(x).yScale(y);
-  const accessor = priceShape.accessor();
-  const areaNav = getLinearNavArea(kind).xScale(xNav).yScale(yNav);
-
-  const xAxisBottom = d3.axisBottom(x);
-  const yAxisLeft = d3.axisLeft(y);
-
-  // Crosshair
-  let crosshair;
-  if (isCrosshair) {
-    const priceAnnotationLeft = primitives.plot.axisannotation().axis(yAxisLeft).orient('left')
-      .format(d3.format(',.2f'));
-    const timeAnnotationBottom = primitives.plot.axisannotation().axis(xAxisBottom).orient('bottom')
-      .format(d3.timeFormat('%Y-%m-%d')).width(65).translate([0, height]);
-    crosshair = primitives.plot.crosshair().xScale(x).yScale(y)
-      .xAnnotation(timeAnnotationBottom).yAnnotation(priceAnnotationLeft);
-  }
-
-  // Focus group
-  const focus = svg.append('g').attr('class', 'focus')
-    .attr('transform', `translate(${margin.left},${margin.top})`);
-  const clipId = 'linear-clip-' + Math.random().toString(36).substring(2);
-  focus.append('clipPath').attr('id', clipId)
-    .append('rect').attr('x', 0).attr('y', 0).attr('width', width).attr('height', height);
-
-  // Volume (for Bar/Trade kinds, or Quote sizes)
-  let yVolume, volume;
-  const hasQuoteSize = kind === LINEAR_QUOTE && data.length > 0 && data[0].bidSize !== undefined;
-  if (isVolume && (kind === LINEAR_BAR || kind === LINEAR_TRADE)) {
-    yVolume = d3.scaleLinear().range([y(0), y(0.3)]);
-    volume = primitives.plot.volume().xScale(x).yScale(yVolume);
-    focus.append('g').attr('class', 'volume').attr('clip-path', `url(#${clipId})`);
-  }
-  let yQuoteSize;
-  if (isVolume && hasQuoteSize) {
-    // Stacked bars: ask sizes above zero line, bid sizes below
-    yQuoteSize = d3.scaleLinear(); // range set after height known
-    focus.append('g').attr('class', 'quote-size').attr('clip-path', `url(#${clipId})`);
-  }
-
-  focus.append('g').attr('class', 'price').attr('clip-path', `url(#${clipId})`);
-  const linearAnnotations = [];
-  if (cfg.pricePane && Array.isArray(cfg.pricePane.annotations) && cfg.pricePane.annotations.length > 0) {
-    const gAnnotations = focus.append('g').attr('class', 'annotations').attr('clip-path', `url(#${clipId})`);
-    for (let ai = 0; ai < cfg.pricePane.annotations.length; ai++) {
-      const ann = cfg.pricePane.annotations[ai];
-      linearAnnotations.push({ ...ann, group: gAnnotations, _dragId: `linear-price-${ai}`, _layoutRef: ann });
-    }
-  }
-  focus.append('g').attr('class', 'x axis').attr('transform', `translate(0,${height})`);
-  focus.append('g').attr('class', 'y axis');
-  if (isCrosshair) {
-    focus.append('g').attr('class', 'crosshair').call(crosshair);
-  }
-
-  // Nav group
-  const nav = svg.append('g').attr('class', 'nav')
-    .attr('transform', `translate(${marginNav.left},${marginNav.top})`);
-  nav.append('g').attr('class', 'area');
-  nav.append('g').attr('class', 'pane');
-
-  function onLinearDragEnd() {
-    if (typeof window._forceSyncEditor === 'function') window._forceSyncEditor();
-  }
-
-  // Draw function
-  function draw() {
-    const priceSelection = focus.select('g.price');
-    const datum = priceSelection.datum();
-    if (!datum || datum.length === 0) return;
-    const timeDomain = x.zoomable().domain();
-    const mn = Math.max(0, Math.min(datum.length - 1, Math.round(timeDomain[0])));
-    const mx = Math.max(0, Math.min(datum.length - 1, Math.round(timeDomain[1])));
-    const sliced = datum.slice(mn, mx + 1);
-    y.domain(getLinearYDomain(kind, sliced, accessor));
-    priceSelection.call(priceShape);
-    if (isVolume && (kind === LINEAR_BAR || kind === LINEAR_TRADE) && volume) {
-      focus.select('g.volume').call(volume);
-    }
-    if (isVolume && hasQuoteSize) {
-      drawQuoteSizeBars(focus.select('g.quote-size'), sliced, x, yQuoteSize, height);
-    }
-    if (linearAnnotations.length > 0) {
-      drawAnnotations(linearAnnotations, x, y, width, height);
-      setupDraggableAnnotations(linearAnnotations, x, y, width, height, onLinearDragEnd);
-    }
-    focus.select('g.x.axis').call(xAxisBottom);
-    focus.select('g.y.axis').call(yAxisLeft);
-  }
-
-  // Brush
-  function brushed(event) {
-    if (!event.sourceEvent) return;
-    lastSelectionWarning = null;
-    const zoomable = x.zoomable();
-    const zoomableNav = xNav.zoomable();
-    zoomable.domain(zoomableNav.domain());
-    if (event.selection !== null) {
-      currentSelectionDomain = event.selection.map(zoomableNav.invert);
-      zoomable.domain(currentSelectionDomain);
-    } else {
-      currentSelectionDomain = null;
-    }
-    draw();
-  }
-  brushNav.on('end', brushed);
-
-  // Set domains
-  const fullLinearDomain = data.map(accessor.time);
-  x.domain(fullLinearDomain);
-  x._fullDomain = fullLinearDomain;
-  xNav.domain(x.domain());
-  y.domain(getLinearYDomain(kind, data, accessor));
-  yNav.domain(y.domain());
-  if (isVolume && (kind === LINEAR_BAR || kind === LINEAR_TRADE) && yVolume) {
-    yVolume.domain(primitives.scale.plot.volume(data, accessor).domain());
-  }
-  if (isVolume && hasQuoteSize) {
-    const maxSize = d3.max(data, d => Math.max(d.bidSize || 0, d.askSize || 0));
-    // Range: zero line at 70% of height, ask goes up to 50%, bid goes down to 90%
-    const zeroY = height * 0.7;
-    const topY = height * 0.5;
-    const botY = height * 0.9;
-    yQuoteSize.domain([0, maxSize * 1.1]).range([0, zeroY - topY]);
-    yQuoteSize._zeroY = zeroY;
-    yQuoteSize._botMax = botY - zeroY;
-  }
-
-  // Binddata
-  focus.select('g.price').datum(data);
-  if (isVolume && (kind === LINEAR_BAR || kind === LINEAR_TRADE)) {
-    focus.select('g.volume').datum(data);
-  }
-  nav.select('g.area').datum(data).call(areaNav);
-  const navPaneSelection = nav.select('g.pane');
-  navPaneSelection.call(brushNav);
-
-  const fullZoomDomain = xNav.zoomable().domain().slice();
-  if (pendingSelection !== undefined) {
-    const resolved = resolveSelectionIndices(pendingSelection, data, accessor.time);
-    pendingSelection = undefined;
-    lastSelectionWarning = resolved.warning;
-    currentSelectionDomain = resolved.indices
-      ? indicesToZoomDomain(resolved.indices, data.length, fullZoomDomain)
-      : null;
-  }
-
-  if (currentSelectionDomain != null) {
-    x.zoomable().domain(currentSelectionDomain);
-    const zoomableNav = xNav.zoomable();
-    const navRange = zoomableNav.range();
-    const px0 = Math.max(navRange[0], Math.min(navRange[1], zoomableNav(currentSelectionDomain[0])));
-    const px1 = Math.max(navRange[0], Math.min(navRange[1], zoomableNav(currentSelectionDomain[1])));
-    if (px1 > px0) {
-      brushNav.move(navPaneSelection, [px0, px1]);
-    }
-  } else {
-    x.zoomable().domain(fullZoomDomain);
-  }
-  navPaneSelection.selectAll('rect').attr('height', heightNav);
-  draw();
-  setStatus(lastSelectionWarning || `${data.length}${fullData ? ' / ' + fullData.length : ''} points [${kind}]`);
-}
-
 /* ═══════════════════════════════════════════════════════════════════
- *  RENDER (dispatcher)
+ *  RENDER
  * ═══════════════════════════════════════════════════════════════════ */
 
 function render() {
   const cfg = config;
   if (!cfg) return;
+  const kind = cfg._primaryKind || LINEAR_BAR;
 
-  // Linear mode
-  if (cfg._linearMode) {
-    renderLinear();
-    return;
-  }
-
-  // OHLCV mode (original)
   if (!cfg.width) return;
   if (!cfg.ohlcv || !cfg.ohlcv.data || cfg.ohlcv.data.length === 0) {
     d3.select('#chart-svg').select('svg').remove();
-    setStatus(fullData ? `0 / ${fullData.length} bars` : 'No OHLCV data'); return;
+    setStatus(formatCountStatus(0, fullData ? fullData.length : null, kind));
+    return;
   }
 
   const id = Math.random().toString(36).substring(2);
@@ -2582,7 +2433,7 @@ function render() {
   }
 
   const pricePane = createPricePane(cfg, lh, lv, timePane.timeScale, timePane.timeAnnotation,
-    svg, isCandlestick, isVolume, isCrosshair, id, onDragEnd);
+    svg, linearViewMode, isVolume, isCrosshair, id, onDragEnd);
 
   const indicatorPanes = [];
   for (let i = 0; i < (cfg.indicatorPanes || []).length; ++i) {
@@ -2635,7 +2486,7 @@ function render() {
   timePane.timeScale.domain(fullOhlcvDomain);
   timePane.timeScale._fullDomain = fullOhlcvDomain;
   if (navPane.timeScale) navPane.timeScale.domain(timePane.timeScale.domain());
-  pricePane.yPrice.domain(primitives.scale.plot.ohlc(cfg.ohlcv.data, pricePane.priceAccessor).domain());
+  pricePane.yPrice.domain(getLinearYDomain(kind, cfg.ohlcv.data, pricePane.priceAccessor));
   if (navPane.priceScale) navPane.priceScale.domain(pricePane.yPrice.domain());
   if (pricePane.yVolume) {
     pricePane.yVolume.domain(primitives.scale.plot.volume(cfg.ohlcv.data).domain());
@@ -2677,7 +2528,7 @@ function render() {
     navPane.paneSelection.selectAll('rect').attr('height', lv.navigationPane.height);
   }
   draw();
-  setStatus(lastSelectionWarning || `${cfg.ohlcv.data.length}${fullData ? ' / ' + fullData.length : ''} bars`);
+  setStatus(lastSelectionWarning || formatCountStatus(cfg.ohlcv.data.length, fullData ? fullData.length : null, kind));
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -2749,10 +2600,10 @@ function applyDefaults(cfg) {
   if (cfg.nav === false) cfg.navigationPane = undefined;
   else if (!cfg.navigationPane) cfg.navigationPane = defaultNavPane();
   else cfg.navigationPane = { ...defaultNavPane(), ...cfg.navigationPane };
-  // Linear mode defaults
-  if (cfg._linearMode) {
-    if (!cfg.widthFraction) cfg.widthFraction = 1;
-    if (!cfg.heightFraction) cfg.heightFraction = 0.618;
+  if (!cfg._primaryKind) {
+    cfg._primaryKind = (cfg.ohlcv && Array.isArray(cfg.ohlcv.data) && cfg.ohlcv.data.length > 0)
+      ? detectEntityKindFromData(cfg.ohlcv.data)
+      : LINEAR_BAR;
   }
   return cfg;
 }
@@ -2825,24 +2676,18 @@ function mergeDataAndLayout(dataStore, layout) {
       const data = primaryEntry.data || [];
       const mnemonic = primaryEntry.mnemonic || primaryName;
 
-      if (type === 'bar') {
-        if (!cfg.ohlcv) cfg.ohlcv = {};
-        cfg.ohlcv.data = data;
-        cfg.ohlcv.name = mnemonic;
-        cfg._linearMode = false;
-      } else {
-        cfg._linearMode = true;
-        cfg._linearData = data;
-        cfg._linearKind = type;
-        cfg._linearMnemonic = mnemonic;
-        if (!cfg.ohlcv) cfg.ohlcv = { data: [] };
-      }
+      if (!cfg.ohlcv) cfg.ohlcv = {};
+      cfg.ohlcv.data = data;
+      cfg.ohlcv.name = mnemonic;
+      cfg._primaryKind = type;
     } else {
       unresolvedRefs.push(primaryName);
       if (!cfg.ohlcv) cfg.ohlcv = { data: [] };
+      cfg._primaryKind = LINEAR_BAR;
     }
   } else {
     if (!cfg.ohlcv) cfg.ohlcv = { data: [] };
+    cfg._primaryKind = LINEAR_BAR;
   }
 
   // Resolve indicator pane series references
@@ -2974,43 +2819,26 @@ let dataStore = null;
 /** Loaded layout (persists across data reloads) */
 let layoutStore = null;
 
+function defaultLinearViewForKind(kind, cfg) {
+  if (cfg && cfg.linearView) return cfg.linearView;
+  if (kind === LINEAR_QUOTE) return 'bars';
+  if (kind === LINEAR_TRADE || kind === LINEAR_SCALAR) return 'line';
+  return (cfg && cfg.ohlcv && cfg.ohlcv.candlesticks === false) ? 'bars' : 'candlesticks';
+}
+
 function loadConfig(raw) {
   const cfg = applyDefaults(nullsToNaN(parseDates(raw)));
-
-  // Linear mode (set by mergeDataAndLayout)
-  if (cfg._linearMode) {
-    const kind = cfg._linearKind;
-    if (kind === LINEAR_BAR) linearViewMode = cfg.linearView || 'candlesticks';
-    else if (kind === LINEAR_QUOTE) linearViewMode = cfg.linearView || 'bars';
-    else if (kind === LINEAR_TRADE) linearViewMode = cfg.linearView || 'line';
-    else if (kind === LINEAR_SCALAR) linearViewMode = cfg.linearView || 'line';
-    config = cfg;
-    fullData = (cfg._linearData || []).slice();
-    replayIndex = fullData.length;
-    isCrosshair = cfg.crosshair === true;
-    isVolume = cfg.volumeInPricePane !== false;
-    document.getElementById('volume-toggle').checked = isVolume;
-    document.getElementById('crosshair-toggle').checked = isCrosshair;
-    updateLinearViewControls(kind);
-    currentSelectionDomain = null;
-    pendingSelection = cfg.selection;
-    lastSelectionWarning = null;
-    render();
-    showDataControls();
-    return;
-  }
-
-  // Bar (OHLCV) mode
-  cfg._linearMode = false;
+  const kind = cfg._primaryKind || LINEAR_BAR;
+  linearViewMode = defaultLinearViewForKind(kind, cfg);
+  isCandlestick = linearViewMode === 'candlesticks';
   config = cfg;
   fullData = (cfg.ohlcv && cfg.ohlcv.data || []).slice();
   replayIndex = fullData.length;
-  isCandlestick = cfg.ohlcv ? cfg.ohlcv.candlesticks !== false : true;
   isVolume = cfg.volumeInPricePane !== false;
   isCrosshair = cfg.crosshair === true;
   document.getElementById('volume-toggle').checked = isVolume;
   document.getElementById('crosshair-toggle').checked = isCrosshair;
-  updateLinearViewControls(null);
+  updateLinearViewControls(kind);
   currentSelectionDomain = null;
   pendingSelection = cfg.selection;
   lastSelectionWarning = null;
@@ -3196,10 +3024,9 @@ function showDataControls() {
 
 function updateBarCount() {
   if (!fullData) { setStatus(''); return; }
-  const current = config._linearMode
-    ? (config._linearData || []).length
-    : (config.ohlcv && config.ohlcv.data ? config.ohlcv.data.length : 0);
-  setStatus(current + ' / ' + fullData.length + ' bars');
+  const kind = (config && config._primaryKind) || LINEAR_BAR;
+  const current = config && config.ohlcv && config.ohlcv.data ? config.ohlcv.data.length : 0;
+  setStatus(formatCountStatus(current, fullData.length, kind));
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -3207,11 +3034,7 @@ function updateBarCount() {
  * ═══════════════════════════════════════════════════════════════════ */
 
 function setReplayData(slice) {
-  if (config._linearMode) {
-    config._linearData = slice;
-  } else {
-    config.ohlcv.data = slice;
-  }
+  config.ohlcv.data = slice;
 }
 
 function replayClear() {
@@ -3260,16 +3083,13 @@ function replayAll() {
 
 document.getElementById('candlestick-toggle').addEventListener('change', function() {
   isCandlestick = this.checked;
+  linearViewMode = this.checked ? 'candlesticks' : 'bars';
   render();
 });
 
 document.getElementById('linear-view-select').addEventListener('change', function() {
-  if (config && !config._linearMode) {
-    // OHLCV mode: toggle candlesticks/bars
-    isCandlestick = this.value === 'candlesticks';
-  } else {
-    linearViewMode = this.value;
-  }
+  linearViewMode = this.value;
+  isCandlestick = this.value === 'candlesticks';
   render();
 });
 
