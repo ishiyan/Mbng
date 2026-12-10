@@ -110,6 +110,7 @@ Structure depends on `annotationType` of the series:
 | `axisRight` | `boolean` | `false` | Show right Y axis |
 | `crosshair` | `boolean` | `false` | Enable crosshair |
 | `volumeInPricePane` | `boolean` | `false` | Volume bars in price pane |
+| `volumeLogScale` | `boolean` | `false` | Use zero-safe logarithmic scaling (`log(1 + volume)`) for bar/trade volume in the price pane; requires visible volume bars |
 | `linearView` | `string` | — | Default view: `"candlesticks"` \| `"bars"` \| `"line"` \| `"area"` \| `"dots"` |
 | `timeAnnotationFormat` | `string` | — | d3 time format for crosshair |
 | `timeTicksFormat` | `string` | — | d3 time format for axis ticks |

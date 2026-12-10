@@ -296,7 +296,7 @@ const defaultConfig = () => ({
   ohlcv: { name: '', data: [], candlesticks: true },
   pricePane: defaultPane(),
   indicatorPanes: [],
-  crosshair: false, volumeInPricePane: false,
+  crosshair: false, volumeInPricePane: false, volumeLogScale: false,
   menuVisible: false, downloadSvgVisible: false
 });
 
@@ -1690,7 +1690,8 @@ function createPricePane(cfg, lh, lv, timeScale, timeAnnotationBottom, svg, view
   const hasQuoteSize = kind === LINEAR_QUOTE &&
     data.some(d => (d.bidSize != null && Number.isFinite(d.bidSize)) || (d.askSize != null && Number.isFinite(d.askSize)));
   if (useVolume && hasVolumeData) {
-    pane.yVolume = d3.scaleLinear().range([pane.yPrice(0), pane.yPrice(0.3)]);
+    pane.yVolume = cfg.volumeLogScale === true ? d3.scaleSymlog().constant(1) : d3.scaleLinear();
+    pane.yVolume.range([pane.yPrice(0), pane.yPrice(0.3)]);
     pane.volume = primitives.plot.volume().xScale(timeScale).yScale(pane.yVolume);
     pane.groupVolume = pane.group.append('g').attr('class', 'volume').attr('clip-path', clipUrl);
   }
@@ -2251,7 +2252,8 @@ function updateLinearViewControls(kind) {
   // Show/hide volume toggle based on whether data has volume
   const hasVolume = effectiveKind === LINEAR_BAR || effectiveKind === LINEAR_TRADE || effectiveKind === LINEAR_QUOTE;
   volToggle.style.display = hasVolume ? '' : 'none';
-  volLabel.textContent = effectiveKind === LINEAR_QUOTE ? 'Sizes' : 'Volume';
+  const volumeLabel = config?.volumeLogScale === true ? 'Volume (log)' : 'Volume';
+  volLabel.textContent = effectiveKind === LINEAR_QUOTE ? 'Sizes' : volumeLabel;
   select.innerHTML = '';
   const options = {
     bar: [['candlesticks', 'Candlesticks'], ['bars', 'OHLC Bars'], ['line', 'Line'], ['area', 'Area']],
@@ -2593,6 +2595,7 @@ function applyDefaults(cfg) {
   if (cfg.axisRight === undefined) cfg.axisRight = def.axisRight;
   if (cfg.crosshair === undefined) cfg.crosshair = def.crosshair;
   if (cfg.volumeInPricePane === undefined) cfg.volumeInPricePane = def.volumeInPricePane;
+  if (cfg.volumeLogScale === undefined) cfg.volumeLogScale = def.volumeLogScale;
   if (!cfg.indicatorPanes) cfg.indicatorPanes = [];
   for (let i = 0; i < cfg.indicatorPanes.length; i++) {
     cfg.indicatorPanes[i] = { ...defaultPane(), ...cfg.indicatorPanes[i] };
