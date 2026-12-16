@@ -68,7 +68,7 @@ Data files are self-sufficient (auto-layout). Layout files refine presentation a
 - **Navigation pane**: brush-based zoom with optional initial `"selection"` range in layout JSON; disable pane with `"nav": false`
 - **Replay controls**: step through bars one at a time or in batches
 - **Crosshair**: with axis annotations
-- **Theme system**: light/dark with 24 CSS custom properties (see [THEMES.md](THEMES.md))
+- **Theme system**: light/dark (dark by default) with 24 CSS custom properties (see [THEMES.md](THEMES.md))
 - **Layout editor**: live JSON editing with Apply/Format/Copy/Save
 - **Theme editor**: live CSS variable tweaking
 - **Export**: SVG (with embedded theme CSS) and PNG (2x resolution)
