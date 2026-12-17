@@ -231,7 +231,7 @@ body { background: var(--bg); color: var(--fg); }
   <div id="chart-svg"></div>
 </div>
 
-<div id="layout-editor">
+<div id="layout-editor" class="collapsed">
   <div id="layout-editor-header">
     <span>Layout Editor</span>
     <button id="btn-layout-toggle" title="Collapse/expand">&#9660;</button>
@@ -3143,6 +3143,7 @@ document.getElementById('btn-save-png').addEventListener('click', savePng);
 
   header.addEventListener('click', function() {
     editor.classList.toggle('collapsed');
+    if (!editor.classList.contains('collapsed')) autoResize();
   });
 
   document.getElementById('btn-layout-apply').addEventListener('click', function() {
